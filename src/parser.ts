@@ -59,16 +59,20 @@ export function parseSchema(
   const parser = new Parser();
 
   const tables: ReadTable[] = [];
+  // The defined tables a DROP TABLE named, with the name as written, until a CREATE VIEW takes it.
+  const dropped = new Map<ReadTable, string>();
   for (const body of splitStatements(sql, database)) {
     const table = readTable(body, parser, database);
     if (table) {
+      for (const gone of tablesNamed([...dropped.keys()], table.name)) refuseTableStatement('DROP', dropped.get(gone)!);
       // The database ignores a CREATE TABLE IF NOT EXISTS of a table that is already there.
       if (!(table.ifNotExists && tables.some((other) => sameName(other.name, table.name)))) tables.push(table);
       continue;
     }
-    refuseDropOfDefinedTable(tables, body, database);
+    readDropOrRenameTable(tables, dropped, body, database);
     readAlterTable(tables, body, parser, database);
   }
+  for (const name of dropped.values()) refuseTableStatement('DROP', name);
   return tables.map((table) => tableDef(table, database));
 }
 
@@ -79,8 +83,13 @@ const CREATE_TABLE = new RegExp(
   'i',
 );
 const ALTER_TABLE = new RegExp(String.raw`^ALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?:ONLY\s+)?(${QUALIFIED_NAME})`, 'i');
-const DROP_TABLE = /^DROP\s+TABLE\s+(?:IF\s+EXISTS\s+)?/i;
+const DROP_OR_RENAME_TABLE = /^(DROP|RENAME)\s+TABLE\s+(?:IF\s+EXISTS\s+)?/i;
 const LEADING_NAME = new RegExp(String.raw`^${QUALIFIED_NAME}`);
+/** A CREATE VIEW, with what MySQL (ALGORITHM, DEFINER, SQL SECURITY) writes before VIEW. */
+const CREATE_VIEW = new RegExp(
+  String.raw`^CREATE\s+(?:OR\s+REPLACE\s+)?(?:ALGORITHM\s*=\s*\w+\s+)?(?:DEFINER\s*=\s*\S+\s+)?(?:SQL\s+SECURITY\s+\w+\s+)?(?:(?:TEMP|TEMPORARY|RECURSIVE|MATERIALIZED)\s+)*VIEW\s+(?:IF\s+NOT\s+EXISTS\s+)?(${QUALIFIED_NAME})`,
+  'i',
+);
 
 /**
  * Words that open a table constraint rather than a column. Each is reserved in its dialect, so a column
@@ -190,17 +199,38 @@ function readColumn(
   };
 }
 
-/** Throws for a DROP TABLE of a table defined before it. One that precedes its CREATE TABLE is fine. */
-function refuseDropOfDefinedTable(tables: ReadTable[], body: string, database: DatabaseDialect): void {
-  const match = DROP_TABLE.exec(body);
+/**
+ * A RENAME TABLE of a table defined before it is an error. A DROP TABLE of one is noted in `dropped`
+ * and is an error too, unless a CREATE VIEW takes the name afterwards: a dump writes a view's columns
+ * as a stand-in table first. A DROP TABLE that precedes its CREATE TABLE is fine.
+ */
+function readDropOrRenameTable(
+  tables: ReadTable[],
+  dropped: Map<ReadTable, string>,
+  body: string,
+  database: DatabaseDialect,
+): void {
+  const view = CREATE_VIEW.exec(body);
+  if (view) {
+    for (const table of tablesNamed(tables, qualifiedName(view[1], database))) dropped.delete(table);
+    return;
+  }
+  const match = DROP_OR_RENAME_TABLE.exec(body);
   if (!match) return;
 
+  // Each item of a DROP TABLE is a name; each of a RENAME TABLE starts with the old one.
   for (const item of splitAtCommas(tokens(body, match[0].length, body.length, database))) {
     const name = item.length ? LEADING_NAME.exec(body.slice(item[0].start))?.[0] : undefined;
-    if (name && tablesNamed(tables, qualifiedName(name, database)).length) {
-      throw new Error(`Cannot apply DROP TABLE ${name}: the table is defined before it. Keep only the tables the schema leaves.`);
+    if (!name) continue;
+    for (const table of tablesNamed(tables, qualifiedName(name, database))) {
+      if (match[1].toUpperCase() === 'RENAME') refuseTableStatement('RENAME', name);
+      dropped.set(table, name);
     }
   }
+}
+
+function refuseTableStatement(verb: 'DROP' | 'RENAME', name: string): never {
+  throw new Error(`Cannot apply ${verb} TABLE ${name}: the table is defined before it. Keep only the tables the schema leaves.`);
 }
 
 /**
