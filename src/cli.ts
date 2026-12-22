@@ -116,9 +116,22 @@ const handlers: CommandHandlers = {
     console.log('Setting up litedbmodel-gen...\n');
 
     copyTemplate(dirs.templatesDir);
-    updateRenderersIndex(dirs.renderersDir);
-    updateDatasourcesIndex(dirs.datasourcesDir);
-    updateConfig(absConfigPath);
+    registerInIndex(
+      dirs.renderersDir,
+      'embeds',
+      "import { litedbmodelColumns } from 'litedbmodel-gen';",
+      `  litedbmodel_columns: {
+    ...litedbmodelColumns,
+    dependsOn: ['schema'],
+  },`,
+    );
+    registerInIndex(
+      dirs.datasourcesDir,
+      'datasourceTypes',
+      "import { sqlSchema } from 'litedbmodel-gen';",
+      '  sql_schema: sqlSchema,',
+    );
+    if (!updateConfig(absConfigPath)) return;
 
     console.log('\nDone! Next steps:');
     console.log('  1. Edit embedoc.config.yaml — set path/database in the schema datasource');
@@ -152,96 +165,44 @@ function resolvePackageTemplate(): string {
   throw new Error('Could not find model.hbs template in package');
 }
 
-function updateRenderersIndex(renderersDir: string): void {
-  const filePath = join(renderersDir, 'index.ts');
+/**
+ * Adds a registration to an embedoc index: the import as the first line of the file (imports are
+ * hoisted, so any line will do) and the entry first in the exported object. Nothing already in the
+ * file is rewritten. A file without that object is left as it is and the lines to add are printed.
+ */
+function registerInIndex(indexDir: string, objectName: string, importLine: string, entry: string): void {
+  const filePath = join(indexDir, 'index.ts');
   if (!existsSync(filePath)) {
-    console.error(`  warn  ${filePath} not found, skipping renderers setup`);
+    console.error(`  warn  ${filePath} not found, skipping ${objectName} setup`);
     return;
   }
 
-  let content = readFileSync(filePath, 'utf-8');
+  const content = readFileSync(filePath, 'utf-8');
   if (content.includes('litedbmodel-gen')) {
     console.log(`  skip  ${filePath} (already configured)`);
     return;
   }
 
-  const importLine = "import { litedbmodelColumns } from 'litedbmodel-gen';";
-
-  const entry = `  litedbmodel_columns: {
-    ...litedbmodelColumns,
-    dependsOn: ['schema'],
-  },`;
-
-  if (content.includes('import ')) {
-    const lastImportIdx = content.lastIndexOf('import ');
-    const lineEnd = content.indexOf('\n', lastImportIdx);
-    content = content.slice(0, lineEnd + 1) + importLine + '\n' + content.slice(lineEnd + 1);
-  } else {
-    content = importLine + '\n\n' + content;
-  }
-
-  content = insertIntoObject(content, 'embeds', entry);
-
-  writeFileSync(filePath, content, 'utf-8');
-  console.log(`  update  ${filePath}`);
-}
-
-function updateDatasourcesIndex(datasourcesDir: string): void {
-  const filePath = join(datasourcesDir, 'index.ts');
-  if (!existsSync(filePath)) {
-    console.error(`  warn  ${filePath} not found, skipping datasources setup`);
+  // A type annotation is allowed between the name and the `=`.
+  const opening = new RegExp(`^export\\s+const\\s+${objectName}(?:\\s*:[^=]*)?\\s*=\\s*\\{`, 'm').exec(content);
+  if (!opening) {
+    console.error(
+      `  warn  ${filePath}: no "export const ${objectName} = {" found, so the file is left as it is. Add these lines:\n\n` +
+        `${importLine}\n\n${entry}\n`,
+    );
     return;
   }
 
-  let content = readFileSync(filePath, 'utf-8');
-  if (content.includes('litedbmodel-gen')) {
-    console.log(`  skip  ${filePath} (already configured)`);
-    return;
-  }
-
-  const importLine = "import { sqlSchema } from 'litedbmodel-gen';";
-
-  const entry = '  sql_schema: sqlSchema,';
-
-  if (content.includes('import ')) {
-    const lastImportIdx = content.lastIndexOf('import ');
-    const lineEnd = content.indexOf('\n', lastImportIdx);
-    content = content.slice(0, lineEnd + 1) + importLine + '\n' + content.slice(lineEnd + 1);
-  } else {
-    content = importLine + '\n\n' + content;
-  }
-
-  content = insertIntoObject(content, 'datasourceTypes', entry);
-
-  writeFileSync(filePath, content, 'utf-8');
+  const at = opening.index + opening[0].length;
+  const rest = content.slice(at);
+  const separator = /^\r?\n/.test(rest) ? '' : '\n';
+  writeFileSync(filePath, `${importLine}\n${content.slice(0, at)}\n${entry}${separator}${rest}`, 'utf-8');
   console.log(`  update  ${filePath}`);
 }
 
-function insertIntoObject(source: string, objectName: string, entry: string): string {
-  const pattern = new RegExp(`(export\\s+const\\s+${objectName}\\s*=\\s*\\{)([^}]*)(\\})`);
-  const match = source.match(pattern);
-  if (!match) return source;
-
-  const [, opening, body, closing] = match;
-  const trimmedBody = body.replace(/\s+/g, ' ').trim();
-
-  let newBody: string;
-  if (trimmedBody === '' || trimmedBody.startsWith('//')) {
-    newBody = `\n${entry}\n`;
-  } else {
-    newBody = body.trimEnd() + '\n' + entry + '\n';
-  }
-
-  return source.replace(pattern, `${opening}${newBody}${closing}`);
-}
-
-function updateConfig(configPath: string): void {
+/** Returns false when the config was left as it is for the user to edit. */
+function updateConfig(configPath: string): boolean {
   let content = readFileSync(configPath, 'utf-8');
-
-  if (content.includes('sql_schema')) {
-    console.log('  skip  embedoc.config.yaml (sql_schema already configured)');
-    return;
-  }
 
   const datasourceBlock = `  schema:
     type: sql_schema
@@ -251,6 +212,28 @@ function updateConfig(configPath: string): void {
       - output_path: "./models/{model_class}.ts"
         template: model.hbs
         overwrite: false`;
+
+  const targetsInsert = `  - pattern: "./models/**/*.ts"
+    comment_style: block`;
+
+  // A second "schema" key would make the file unreadable, so another datasource of that name is left
+  // to the user.
+  const config = (yaml.load(content) ?? {}) as { datasources?: Record<string, { type?: unknown } | null> | null };
+  const datasources = config.datasources ?? {};
+  if ('schema' in datasources && datasources['schema']?.type !== 'sql_schema') {
+    console.error(
+      `  warn  ${configPath}: another datasource is already named "schema", so the file is left as it is.\n` +
+        'Add the datasource and the target below, under a datasource name of your own, and use that name ' +
+        'as datasource="…" in the markers and in the renderer\'s dependsOn:\n\n' +
+        `datasources:\n${datasourceBlock.replace('schema:', '<name>:')}\n\ntargets:\n${targetsInsert}\n`,
+    );
+    return false;
+  }
+
+  if (content.includes('sql_schema')) {
+    console.log('  skip  embedoc.config.yaml (sql_schema already configured)');
+    return true;
+  }
 
   if (content.includes('datasources: {}')) {
     content = content.replace('datasources: {}', 'datasources:\n' + datasourceBlock);
@@ -263,9 +246,6 @@ function updateConfig(configPath: string): void {
   }
 
   if (!content.includes('models/**/*.ts')) {
-    const targetsInsert = `  - pattern: "./models/**/*.ts"
-    comment_style: block`;
-
     if (content.includes('targets:')) {
       const idx = content.indexOf('targets:');
       const lineEnd = content.indexOf('\n', idx);
@@ -275,6 +255,7 @@ function updateConfig(configPath: string): void {
 
   writeFileSync(configPath, content, 'utf-8');
   console.log('  update  embedoc.config.yaml');
+  return true;
 }
 
 createProgram(handlers, pkg.version).parse();

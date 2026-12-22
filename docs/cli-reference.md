@@ -2,7 +2,7 @@
 
 embedoc-based model code generator for litedbmodel. Parses SQL DDL (PostgreSQL / MySQL / SQLite) and generates TypeScript column definitions that stay in sync with your schema.
 
-**Version:** 0.7.27
+**Version:** 0.7.28
 
 ## Table of Contents
 
@@ -30,7 +30,7 @@ embedoc-based model code generator for litedbmodel.
 
 Set up litedbmodel-gen in an embedoc project.
 
-Registers the sql_schema datasource, litedbmodel_columns renderer, and model.hbs template into an existing embedoc project. Copies the starter Handlebars template, updates .embedoc/renderers/index.ts and .embedoc/datasources/index.ts, and adds a schema datasource entry to embedoc.config.yaml.
+Registers the sql_schema datasource, litedbmodel_columns renderer, and model.hbs template into an existing embedoc project. Copies the starter Handlebars template, updates .embedoc/renderers/index.ts and .embedoc/datasources/index.ts, and adds a schema datasource entry to embedoc.config.yaml. Existing registrations are kept: the import is added as the first line and the entry first in the exported object. An index file without `export const embeds = {` (or `datasourceTypes`) is left as it is and the lines to add are printed. A config that already has a datasource named "schema" of another type is left as it is and the datasource and target to add are printed.
 
 **Usage:**
 
@@ -49,7 +49,7 @@ litedbmodel-gen init path/to/embedoc.config.yaml
 
 #### Exit Codes
 
-**Exit 0:** litedbmodel-gen set up successfully. Template copied, renderers/datasources registered, and embedoc config updated.
+**Exit 0:** Setup finished. Template copied, renderers/datasources registered, and embedoc config updated; a file that init could not add to is left as it is and what to add is printed to stderr.
 
 - **stdout:** format=`text`
 

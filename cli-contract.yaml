@@ -3,7 +3,7 @@ cli_contracts: 0.1.0
 
 info:
   title: litedbmodel-gen CLI
-  version: 0.7.27
+  version: 0.7.28
   description: >-
     embedoc-based model code generator for litedbmodel.
     Parses SQL DDL (PostgreSQL / MySQL / SQLite) and generates
@@ -17,7 +17,11 @@ info:
 artifact_slots:
   sql-schemas:
     direction: read
-    description: SQL DDL files for schema parsing
+    description: >-
+      SQL DDL files for schema parsing. The sql_schema datasource and the
+      litedbmodel_columns renderer fail, and embedoc exits with code 1, instead
+      of generating a model that differs from the schema (see "Input that
+      fails" in the README).
   embedoc-config:
     direction: readwrite
     description: embedoc.config.yaml configuration (read and updated during init)
@@ -53,6 +57,12 @@ command_sets:
           Copies the starter Handlebars template, updates
           .embedoc/renderers/index.ts and .embedoc/datasources/index.ts,
           and adds a schema datasource entry to embedoc.config.yaml.
+          Existing registrations are kept: the import is added as the first line
+          and the entry first in the exported object. An index file without
+          `export const embeds = {` (or `datasourceTypes`) is left as it is and
+          the lines to add are printed. A config that already has a datasource
+          named "schema" of another type is left as it is and the datasource and
+          target to add are printed.
         usage:
           - litedbmodel-gen init
           - litedbmodel-gen init path/to/embedoc.config.yaml
@@ -76,9 +86,9 @@ command_sets:
         exits:
           '0':
             description: >-
-              litedbmodel-gen set up successfully.
-              Template copied, renderers/datasources registered,
-              and embedoc config updated.
+              Setup finished. Template copied, renderers/datasources registered,
+              and embedoc config updated; a file that init could not add to is
+              left as it is and what to add is printed to stderr.
             stdout:
               format: text
             files:

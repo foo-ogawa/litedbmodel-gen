@@ -5,16 +5,17 @@ import type { ColumnDef } from './types.js';
 export const litedbmodelColumns = defineEmbed({
   dependsOn: [],
 
+  // Every failure throws: content returned here would replace the columns the file already has.
   async render(ctx) {
     const tableName = ctx.params['table'];
     if (!tableName) {
-      return { content: '// Error: table parameter is required' };
+      throw new Error('table parameter is required');
     }
 
     const dsName = ctx.params['datasource'] || 'schema';
     const ds = ctx.datasources[dsName];
     if (!ds) {
-      return { content: `// Error: datasource "${dsName}" not found` };
+      throw new Error(`datasource "${dsName}" not found`);
     }
 
     const records = await ds.getAll();
@@ -23,7 +24,7 @@ export const litedbmodelColumns = defineEmbed({
     );
 
     if (!tableRecord) {
-      return { content: `// Table "${tableName}" not found in datasource "${dsName}"` };
+      throw new Error(`Table "${tableName}" not found in datasource "${dsName}"`);
     }
 
     return {

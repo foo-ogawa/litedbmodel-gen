@@ -225,6 +225,8 @@ This automatically:
 - Adds a `schema` datasource config to `embedoc.config.yaml`
 - Adds `./models/**/*.ts` to the build targets
 
+What you already registered is kept: the import is added as the first line of the index file and the entry first in the exported object. When an index file has no `export const embeds = {` (or `export const datasourceTypes = {`), or the config already has a datasource of another type named `schema`, `init` leaves that file as it is and prints what to add.
+
 If your config file is not at the default `embedoc.config.yaml`:
 
 ```bash
@@ -262,6 +264,25 @@ npx embedoc build
 npx embedoc watch
 ```
 
+### Input that fails
+
+Rather than generating a model that differs from the schema, `generate` and `build` report an error and exit with code 1. A file with a failing marker is not changed.
+
+| Input | What to do |
+|-------|------------|
+| Two tables of the same name (`auth.users` and `public.users`) | Point `path` at a schema that has only one of them (e.g. `pg_dump --schema=public`) |
+| Two table names that give the same class (`user` and `users`) | Name the class of one of them in `model_classes` |
+| A table name that gives no TypeScript class name (`"Order Items"`, `"order-items"`) | Name its class in `model_classes` |
+| `ALTER TABLE` that adds, drops, renames or modifies a column, changes its type or nullability, renames the table or drops its primary key (`DROP PRIMARY KEY`, or `DROP CONSTRAINT` of the key's name) | Write the table as the schema leaves it in its `CREATE TABLE` (e.g. dump the current database). Dump MySQL without stored procedures (no `mysqldump --routines`): DDL in a procedure body is read as the schema's own |
+| `DROP TABLE` of a table defined before it, unless a `CREATE VIEW` of the same name follows (a dump's stand-in for a view, read as a table), or MySQL's `RENAME TABLE` of one | Keep only the tables the schema leaves |
+| A string, quoted name, dollar quote or block comment that is not closed, or `COPY` data without its `\.` line | Fix the SQL |
+| A column name that matches two columns only in another case | Write the name as the column is written |
+| A marker without `table`, or naming a datasource or table that does not exist | Fix the marker |
+
+Statements that leave the columns as they are (`OWNER TO`, `SET DEFAULT`, `ADD CONSTRAINT`, `ADD KEY`, `DISABLE KEYS`, a `MODIFY` that only adds `AUTO_INCREMENT`, …) are accepted, and the rows of `COPY … FROM stdin` are skipped. A second `CREATE TABLE IF NOT EXISTS` of the same table is ignored, as the database ignores it.
+
+A column name that is not a TypeScript identifier (`"first name"`) is written as a quoted property name: `@column() "first name"?: string;`.
+
 ### Supported SQL Types
 
 #### Common (all dialects)
@@ -279,6 +300,7 @@ npx embedoc watch
 | `DATE` | `@column.date()` | `string` |
 | `JSON`, `JSONB` | `@column.json<unknown>()` | `unknown` (any JSON value — an array or an object; decode it at the read boundary) |
 | `UUID` | `@column.uuid()` | `string` |
+| `CITEXT` (also written `public.citext`) | as `TEXT` | `string` |
 
 #### PostgreSQL Arrays
 
@@ -295,6 +317,7 @@ npx embedoc watch
 | SQL Type | Decorator | TypeScript Type |
 |----------|-----------|-----------------|
 | `TINYINT(1)` | `@column.boolean()` | `boolean` |
+| `TINYINT` of another width | as `INT` | as `INT` |
 
 #### Primary Keys
 
@@ -350,7 +373,7 @@ const tables = parseSchema(sql, { database: 'PostgreSQL' });
   `number` / `Date` shapes litedbmodel 1.2 reads back. For litedbmodel 2.x use
   `litedbmodel-gen@1` (`npm install -D litedbmodel-gen@1`); the two lines generate code that does
   not type-check against the other's litedbmodel.
-- embedoc >= 0.11.0
+- embedoc >= 0.14.10
 - agent-contracts-runtime >= 0.32.0 (for `implement` and `audit` commands)
 
 ## License
