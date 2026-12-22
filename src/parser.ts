@@ -37,6 +37,8 @@ interface ReadTable {
   columns: ReadColumn[];
   /** The columns a PRIMARY KEY constraint lists, in the CREATE TABLE or in an ALTER TABLE after it. */
   primaryKey: Set<string>;
+  /** The name CONSTRAINT gave the PRIMARY KEY, in a column, in a table constraint or in an ALTER TABLE. */
+  primaryKeyName?: string;
 }
 
 /**
@@ -150,9 +152,11 @@ function readTable(
 
   const primaryKey = new Set<string>();
   const columns: ReadTable['columns'] = [];
+  let keyName: string | undefined;
 
   for (const item of splitAtCommas(tokens(body, open + 1, close - 1, database))) {
     if (item.length === 0) continue;
+    keyName ??= primaryKeyName(item);
 
     if (isTableConstraint(item, database)) {
       if (words(item)[0] === 'LIKE') fail('LIKE takes columns from another table');
@@ -163,7 +167,24 @@ function readTable(
     columns.push(readColumn(item, body, parser, database, fail));
   }
 
-  return { name: qualifiedName(match[2], database), columns, primaryKey, ifNotExists: !!match[1] };
+  return { name: qualifiedName(match[2], database), columns, primaryKey, primaryKeyName: keyName, ifNotExists: !!match[1] };
+}
+
+/** The name `CONSTRAINT name PRIMARY KEY` gives the key, in a column or a table constraint. */
+function primaryKeyName(item: Token[]): string | undefined {
+  const itemWords = words(item);
+  const at = itemWords.findIndex((word, i) => word === 'CONSTRAINT' && itemWords[i + 2] === 'PRIMARY');
+  return at === -1 ? undefined : unquote(item[at + 1].text);
+}
+
+/**
+ * Whether the constraint `name` is the table's PRIMARY KEY: the name it was given, or for one given
+ * none, the name PostgreSQL gives it (`<table>_pkey`). Names compare in any case.
+ */
+function isPrimaryKeyConstraint(table: ReadTable, name: string, database: DatabaseDialect): boolean {
+  const unnamed = database === 'PostgreSQL' && (table.primaryKey.size > 0 || table.columns.some((c) => c.primaryKey));
+  const keyName = table.primaryKeyName ?? (unnamed ? `${table.name[table.name.length - 1]}_pkey` : undefined);
+  return keyName?.toLowerCase() === name.toLowerCase();
 }
 
 /** The column a definition (its name, type and options) writes. */
@@ -280,12 +301,17 @@ function readAlterTable(tables: ReadTable[], body: string, parser: SqlParser, da
           const key = primaryKeyColumns(rest, body, database, fail);
           const table = key.length ? target() : undefined;
           for (const column of key) table?.primaryKey.add(column);
+          if (table) table.primaryKeyName = primaryKeyName(rest);
         }
         break;
       }
       case 'DROP': {
         if (words(rest.slice(0, 2)).join(' ') === 'PRIMARY KEY') {
           if (target()) refuse('drops the primary key');
+        } else if (words(rest.slice(0, 1))[0] === 'CONSTRAINT') {
+          const dropped = without(without(rest, 'CONSTRAINT'), 'IF', 'EXISTS')[0];
+          const table = dropped && target();
+          if (table && isPrimaryKeyConstraint(table, unquote(dropped.text), database)) refuse('drops the primary key');
         } else if (isColumn(rest)) {
           const found = targetColumn(without(without(rest, 'COLUMN'), 'IF', 'EXISTS')[0]);
           if (found) refuse(`drops the column ${found.column.name}`);
