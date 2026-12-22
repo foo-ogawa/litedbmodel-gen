@@ -272,7 +272,7 @@ Rather than generating a model that differs from the schema, `generate` and `bui
 |-------|------------|
 | Two tables of the same name (`auth.users` and `public.users`) | Point `path` at a schema that has only one of them (e.g. `pg_dump --schema=public`) |
 | Two table names that give the same class (`user` and `users`) | Name the class of one of them in `model_classes` |
-| `ALTER TABLE` that adds, drops, renames or modifies a column, changes its type or nullability, renames the table or drops its primary key | Write the table as the schema leaves it in its `CREATE TABLE` (e.g. dump the current database) |
+| `ALTER TABLE` that adds, drops, renames or modifies a column, changes its type or nullability, renames the table or drops its primary key (`DROP PRIMARY KEY`, or `DROP CONSTRAINT` of the key's name) | Write the table as the schema leaves it in its `CREATE TABLE` (e.g. dump the current database). Dump MySQL without stored procedures (no `mysqldump --routines`): DDL in a procedure body is read as the schema's own |
 | `DROP TABLE` of a table defined before it, unless a `CREATE VIEW` of the same name follows (a dump's stand-in for a view, read as a table), or MySQL's `RENAME TABLE` of one | Keep only the tables the schema leaves |
 | A string, quoted name, dollar quote or block comment that is not closed, or `COPY` data without its `\.` line | Fix the SQL |
 | A column name that matches two columns only in another case | Write the name as the column is written |
