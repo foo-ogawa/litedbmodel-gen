@@ -22,11 +22,19 @@ interface Token {
   end: number;
 }
 
+/** A column as its definition writes it. */
+interface ReadColumn {
+  name: string;
+  type: ColumnType;
+  notNull: boolean;
+  primaryKey: boolean;
+}
+
 /** A table as its statements define it, before its columns are reported. */
 interface ReadTable {
   /** Each part of its name, without quotes: `public.users` is `['public', 'users']`. */
   name: string[];
-  columns: { name: string; type: ColumnType; notNull: boolean; primaryKey: boolean }[];
+  columns: ReadColumn[];
   /** The columns a PRIMARY KEY constraint lists, in the CREATE TABLE or in an ALTER TABLE after it. */
   primaryKey: Set<string>;
 }
@@ -40,7 +48,8 @@ interface ReadTable {
  * type) and types (`boolean[]`, `point`) — so no table is ever handed to it whole.
  *
  * A PRIMARY KEY an ALTER TABLE adds is the table's as much as one in its CREATE TABLE: pg_dump writes
- * every primary key that way.
+ * every primary key that way. Any other change to a table defined before it (its columns, its name, a
+ * DROP TABLE) is an error rather than ignored: the model would not be the table the schema leaves.
  */
 export function parseSchema(
   sql: string,
@@ -50,18 +59,15 @@ export function parseSchema(
   const parser = new Parser();
 
   const tables: ReadTable[] = [];
-  for (const statement of splitStatements(sql, database)) {
-    const body = withoutLeadingComments(statement, database);
+  for (const body of splitStatements(sql, database)) {
     const table = readTable(body, parser, database);
     if (table) {
-      tables.push(table);
+      // The database ignores a CREATE TABLE IF NOT EXISTS of a table that is already there.
+      if (!(table.ifNotExists && tables.some((other) => sameName(other.name, table.name)))) tables.push(table);
       continue;
     }
-    const added = readAddedPrimaryKey(body, database);
-    if (added) {
-      const target = findTable(tables, added.table);
-      for (const column of added.columns) target?.primaryKey.add(column);
-    }
+    refuseDropOfDefinedTable(tables, body, database);
+    readAlterTable(tables, body, parser, database);
   }
   return tables.map((table) => tableDef(table, database));
 }
@@ -69,10 +75,12 @@ export function parseSchema(
 const NAME = String.raw`(?:"(?:[^"]|"")*"|\`(?:[^\`]|\`\`)*\`|\[[^\]]*\]|[\w$]+)`;
 const QUALIFIED_NAME = String.raw`${NAME}(?:\s*\.\s*${NAME})*`;
 const CREATE_TABLE = new RegExp(
-  String.raw`^CREATE\s+(?:(?:GLOBAL|LOCAL)\s+)?(?:(?:TEMP|TEMPORARY|UNLOGGED)\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(${QUALIFIED_NAME})`,
+  String.raw`^CREATE\s+(?:(?:GLOBAL|LOCAL)\s+)?(?:(?:TEMP|TEMPORARY|UNLOGGED)\s+)?TABLE\s+(IF\s+NOT\s+EXISTS\s+)?(${QUALIFIED_NAME})`,
   'i',
 );
 const ALTER_TABLE = new RegExp(String.raw`^ALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?:ONLY\s+)?(${QUALIFIED_NAME})`, 'i');
+const DROP_TABLE = /^DROP\s+TABLE\s+(?:IF\s+EXISTS\s+)?/i;
+const LEADING_NAME = new RegExp(String.raw`^${QUALIFIED_NAME}`);
 
 /**
  * Words that open a table constraint rather than a column. Each is reserved in its dialect, so a column
@@ -92,6 +100,8 @@ const COLUMN_OPTION: Record<DatabaseDialect, ReadonlySet<string>> = {
   MySQL: new Set([
     ...COLUMN_OPTION_COMMON, 'AS', 'KEY', 'AUTO_INCREMENT', 'ON', 'VISIBLE', 'INVISIBLE', 'COMMENT',
     'COLUMN_FORMAT', 'ENGINE_ATTRIBUTE', 'SECONDARY_ENGINE_ATTRIBUTE', 'STORAGE', 'SRID',
+    // Where an ALTER TABLE puts the column it modifies.
+    'FIRST', 'AFTER',
   ]),
   SQLite: new Set([...COLUMN_OPTION_COMMON, 'AS']),
 };
@@ -103,14 +113,18 @@ const SERIAL = /^(?:SMALL|BIG)?SERIAL[248]?$/i;
  * The table a CREATE TABLE defines, or null for any other statement and for a partition, which is part
  * of its parent table.
  */
-function readTable(body: string, parser: SqlParser, database: DatabaseDialect): ReadTable | null {
+function readTable(
+  body: string,
+  parser: SqlParser,
+  database: DatabaseDialect,
+): (ReadTable & { ifNotExists: boolean }) | null {
   const match = CREATE_TABLE.exec(body);
   if (!match) return null;
 
   // A table that cannot be read is an error, never a table with fewer columns: a model generated from
   // it would silently lose them.
   const fail = (reason: string): never => {
-    throw new Error(`Cannot parse the table ${match[1]}: ${reason}`);
+    throw new Error(`Cannot parse the table ${match[2]}: ${reason}`);
   };
 
   let open = match[0].length;
@@ -130,61 +144,173 @@ function readTable(body: string, parser: SqlParser, database: DatabaseDialect): 
 
   for (const item of splitAtCommas(tokens(body, open + 1, close - 1, database))) {
     if (item.length === 0) continue;
-    const itemWords = words(item);
 
     if (isTableConstraint(item, database)) {
-      if (itemWords[0] === 'LIKE') fail('LIKE takes columns from another table');
+      if (words(item)[0] === 'LIKE') fail('LIKE takes columns from another table');
       for (const column of primaryKeyColumns(item, body, database, fail)) primaryKey.add(column);
       continue;
     }
 
-    if (!/^[\w$]/.test(item[0].text) && !NAME_QUOTES[database].includes(item[0].text[0])) {
-      fail(`'${item[0].text}' does not start a column name in ${database}`);
-    }
-    let typeEnd = item.findIndex((token, i) => i > 0 && COLUMN_OPTION[database].has(itemWords[i]));
-    if (typeEnd === -1) typeEnd = item.length;
-    const options = itemWords.slice(typeEnd);
-
-    const type = readType(parser, database, body, item.slice(1, typeEnd));
-
-    columns.push({
-      name: unquote(item[0].text),
-      type,
-      // The database also makes an identity column, a SERIAL one and (MySQL) an AUTO_INCREMENT one NOT NULL.
-      notNull:
-        options.some((word, i) => (word === 'NULL' && options[i - 1] === 'NOT') || (word === 'IDENTITY' && options[i - 1] === 'AS')) ||
-        options.includes('AUTO_INCREMENT') ||
-        (database !== 'SQLite' && SERIAL.test(type.dataType)),
-      // MySQL also takes a bare KEY in a column for its PRIMARY KEY.
-      primaryKey: options.some(
-        (word, i) => word === 'KEY' && (options[i - 1] === 'PRIMARY' || (database === 'MySQL' && options[i - 1] !== 'UNIQUE')),
-      ),
-    });
+    columns.push(readColumn(item, body, parser, database, fail));
   }
 
-  return { name: qualifiedName(match[1], database), columns, primaryKey };
+  return { name: qualifiedName(match[2], database), columns, primaryKey, ifNotExists: !!match[1] };
+}
+
+/** The column a definition (its name, type and options) writes. */
+function readColumn(
+  item: Token[],
+  sql: string,
+  parser: SqlParser,
+  database: DatabaseDialect,
+  fail: (reason: string) => never,
+): ReadColumn {
+  if (!/^[\w$]/.test(item[0].text) && !NAME_QUOTES[database].includes(item[0].text[0])) {
+    fail(`'${item[0].text}' does not start a column name in ${database}`);
+  }
+  const itemWords = words(item);
+  let typeEnd = item.findIndex((token, i) => i > 0 && COLUMN_OPTION[database].has(itemWords[i]));
+  if (typeEnd === -1) typeEnd = item.length;
+  const options = itemWords.slice(typeEnd);
+
+  const type = readType(parser, database, sql, item.slice(1, typeEnd));
+
+  return {
+    name: unquote(item[0].text),
+    type,
+    // The database also makes an identity column, a SERIAL one and (MySQL) an AUTO_INCREMENT one NOT NULL.
+    notNull:
+      options.some((word, i) => (word === 'NULL' && options[i - 1] === 'NOT') || (word === 'IDENTITY' && options[i - 1] === 'AS')) ||
+      options.includes('AUTO_INCREMENT') ||
+      (database !== 'SQLite' && SERIAL.test(type.dataType)),
+    // MySQL also takes a bare KEY in a column for its PRIMARY KEY.
+    primaryKey: options.some(
+      (word, i) => word === 'KEY' && (options[i - 1] === 'PRIMARY' || (database === 'MySQL' && options[i - 1] !== 'UNIQUE')),
+    ),
+  };
+}
+
+/** Throws for a DROP TABLE of a table defined before it. One that precedes its CREATE TABLE is fine. */
+function refuseDropOfDefinedTable(tables: ReadTable[], body: string, database: DatabaseDialect): void {
+  const match = DROP_TABLE.exec(body);
+  if (!match) return;
+
+  for (const item of splitAtCommas(tokens(body, match[0].length, body.length, database))) {
+    const name = item.length ? LEADING_NAME.exec(body.slice(item[0].start))?.[0] : undefined;
+    if (name && tablesNamed(tables, qualifiedName(name, database)).length) {
+      throw new Error(`Cannot apply DROP TABLE ${name}: the table is defined before it. Keep only the tables the schema leaves.`);
+    }
+  }
 }
 
 /**
- * The table an ALTER TABLE names and the columns of each PRIMARY KEY it adds, or null for any other
- * statement and for an ALTER TABLE that adds none.
+ * Reads an ALTER TABLE of a table defined before it: a PRIMARY KEY it adds is the table's, an action
+ * that would change the model in another way is an error, and every other action leaves the model as
+ * it is.
  */
-function readAddedPrimaryKey(body: string, database: DatabaseDialect): { table: string[]; columns: string[] } | null {
+function readAlterTable(tables: ReadTable[], body: string, parser: SqlParser, database: DatabaseDialect): void {
   const match = ALTER_TABLE.exec(body);
-  if (!match) return null;
+  if (!match) return;
 
   const fail = (reason: string): never => {
     throw new Error(`Cannot parse the ALTER TABLE of ${match[1]}: ${reason}`);
   };
+  const refuse = (change: string): never => {
+    throw new Error(
+      `Cannot apply the ALTER TABLE of ${match[1]}: it ${change}. Write the table as the schema leaves it in its CREATE TABLE.`,
+    );
+  };
+  // Looked up only by an action that concerns the model, so that no other one fails on an ambiguous name.
+  const target = () => findTable(tables, qualifiedName(match[1], database));
+  const targetColumn = (token: Token | undefined) => {
+    const table = token && target();
+    const column = table && findColumn(table, unquote(token.text));
+    return column ? { table, column } : undefined;
+  };
+  // What follows ADD or DROP is a column unless it opens a constraint, an index or (MySQL) a partition.
+  const isColumn = (item: Token[]) =>
+    !isTableConstraint(item, database) && !(database === 'MySQL' && words(item)[0] === 'PARTITION');
 
   const actions = tokens(body, match[0].length, body.length, database);
   // `name *` names the table with its descendants, as a bare name does.
   if (actions[0]?.text === '*') actions.shift();
-  const columns = splitAtCommas(actions).flatMap((action) => {
-    const added = words(action)[0] === 'ADD' ? action.slice(1) : [];
-    return added.length && isTableConstraint(added, database) ? primaryKeyColumns(added, body, database, fail) : [];
-  });
-  return columns.length ? { table: qualifiedName(match[1], database), columns } : null;
+  if (actions[actions.length - 1]?.text === ';') actions.pop();
+
+  for (const action of splitAtCommas(actions)) {
+    const verb = words(action.slice(0, 1))[0];
+    const rest = action.slice(1);
+    switch (verb) {
+      case 'ADD': {
+        if (isColumn(rest)) {
+          const column = without(rest, 'COLUMN');
+          const added = without(column, 'IF', 'NOT', 'EXISTS');
+          const table = target();
+          if (table && !(added !== column && findColumn(table, unquote(added[0].text)))) refuse('adds a column');
+        } else if (isTableConstraint(rest, database)) {
+          const key = primaryKeyColumns(rest, body, database, fail);
+          const table = key.length ? target() : undefined;
+          for (const column of key) table?.primaryKey.add(column);
+        }
+        break;
+      }
+      case 'DROP': {
+        if (words(rest.slice(0, 2)).join(' ') === 'PRIMARY KEY') {
+          if (target()) refuse('drops the primary key');
+        } else if (isColumn(rest)) {
+          const found = targetColumn(without(without(rest, 'COLUMN'), 'IF', 'EXISTS')[0]);
+          if (found) refuse(`drops the column ${found.column.name}`);
+        }
+        break;
+      }
+      case 'RENAME': {
+        const [first, second] = words(rest.slice(0, 2));
+        if (first === 'TO' || first === 'AS' || rest.length === 1) {
+          if (target()) refuse('renames the table');
+        } else {
+          // RENAME [COLUMN] a TO b renames a column; RENAME CONSTRAINT / INDEX / KEY a TO b does not.
+          const found = targetColumn(first === 'COLUMN' ? rest[1] : second === 'TO' ? rest[0] : undefined);
+          if (found) refuse(`renames the column ${found.column.name}`);
+        }
+        break;
+      }
+      case 'ALTER': {
+        const [name, ...change] = without(rest, 'COLUMN');
+        const changeWords = words(change).join(' ');
+        const retypes = /^(SET DATA )?TYPE\b/.test(changeWords);
+        const notNull = /^(SET|DROP) NOT NULL\b/.exec(changeWords)?.[1];
+        const found = retypes || notNull ? targetColumn(name) : undefined;
+        if (!found) break;
+        const { table, column } = found;
+        if (retypes) refuse(`changes the type of the column ${column.name}`);
+        const isPrimaryKey = column.primaryKey || keyColumns(table).has(column);
+        const nullable = notNull === 'DROP' && !isPrimaryKey;
+        if (nullable !== columnDef(column, isPrimaryKey, database).isNullable) {
+          refuse(`changes whether the column ${column.name} is nullable`);
+        }
+        break;
+      }
+      case 'MODIFY':
+      case 'CHANGE': {
+        const named = without(without(rest, 'COLUMN'), 'IF', 'EXISTS');
+        const found = targetColumn(named[0]);
+        if (!found) break;
+        const { table, column } = found;
+        // CHANGE writes the old name before the column's new definition; MODIFY only the definition.
+        const definition = verb === 'CHANGE' ? named.slice(1) : named;
+        const defined = readColumn(definition, body, parser, database, fail);
+        const isPrimaryKey = column.primaryKey || keyColumns(table).has(column);
+        const before = columnDef(column, isPrimaryKey, database);
+        const after = columnDef(defined, isPrimaryKey || defined.primaryKey, database);
+        if (JSON.stringify(before) !== JSON.stringify(after)) refuse(`changes the column ${column.name}`);
+        break;
+      }
+    }
+  }
+}
+
+/** The tokens after the given keywords, or all of them when they do not start with those. */
+function without(list: Token[], ...keywords: string[]): Token[] {
+  return words(list.slice(0, keywords.length)).join(' ') === keywords.join(' ') ? list.slice(keywords.length) : list;
 }
 
 /** Whether an item of a column list, or what an ALTER TABLE adds, is a table constraint rather than a column. */
@@ -210,21 +336,50 @@ function primaryKeyColumns(
     .map((part) => unquote(part[0].text));
 }
 
-/**
- * The table an ALTER TABLE names, resolved as the database resolves a bare name: in any case, and with
- * or without its schema. None for a table the schema does not define, such as a partition.
- */
-function findTable(tables: ReadTable[], name: string[]): ReadTable | undefined {
-  const named = (table: ReadTable) => {
+/** The tables a statement's name refers to: in any case, and with or without its schema. */
+function tablesNamed(tables: ReadTable[], name: string[]): ReadTable[] {
+  return tables.filter((table) => {
     const parts = Math.min(table.name.length, name.length);
     const own = table.name.slice(-parts);
     return name.slice(-parts).every((part, i) => part.toLowerCase() === own[i].toLowerCase());
-  };
-  const found = tables.filter(named);
+  });
+}
+
+/**
+ * The table an ALTER TABLE names, resolved as the database resolves a bare name. None for a table the
+ * schema does not define, such as a partition.
+ */
+function findTable(tables: ReadTable[], name: string[]): ReadTable | undefined {
+  const found = tablesNamed(tables, name);
   if (found.length > 1) {
     throw new Error(`Cannot tell which table ALTER TABLE ${name.join('.')} names: ${found.length} tables have that name`);
   }
   return found[0];
+}
+
+/** Whether two tables are written under the same qualified name. */
+function sameName(a: string[], b: string[]): boolean {
+  return a.length === b.length && a.every((part, i) => part === b[i]);
+}
+
+/**
+ * The column `name` refers to: the one of that very name, else the one that differs from it only in
+ * case.
+ */
+function findColumn(table: ReadTable, name: string): ReadColumn | undefined {
+  let found = table.columns.filter((column) => column.name === name);
+  if (!found.length) found = table.columns.filter((column) => column.name.toLowerCase() === name.toLowerCase());
+  if (found.length > 1) {
+    throw new Error(
+      `Cannot tell which column of the table ${table.name.join('.')} ${name} names: ${found.length} columns have that name`,
+    );
+  }
+  return found[0];
+}
+
+/** The columns the table's PRIMARY KEY constraints list. */
+function keyColumns(table: ReadTable): Set<ReadColumn | undefined> {
+  return new Set([...table.primaryKey].map((name) => findColumn(table, name)));
 }
 
 /** Each part of a qualified name, without quotes. */
@@ -236,19 +391,22 @@ function qualifiedName(name: string, database: DatabaseDialect): string[] {
 
 /** The table as parseSchema reports it, its primary key read from wherever the schema declares it. */
 function tableDef(table: ReadTable, database: DatabaseDialect): TableDef {
+  const keys = keyColumns(table);
   return {
     name: table.name[table.name.length - 1],
-    columns: table.columns.map((column): ColumnDef => {
-      const isPrimaryKey = column.primaryKey || table.primaryKey.has(column.name);
-      const { dataType, length, isArray } = column.type;
-      return {
-        name: column.name,
-        sqlType: normalizeSqlType(dataType, length, isArray, database),
-        isPrimaryKey,
-        isNullable: !isPrimaryKey && !column.notNull,
-        isArray,
-      };
-    }),
+    columns: table.columns.map((column) => columnDef(column, column.primaryKey || keys.has(column), database)),
+  };
+}
+
+/** The column as parseSchema reports it. */
+function columnDef(column: ReadColumn, isPrimaryKey: boolean, database: DatabaseDialect): ColumnDef {
+  const { dataType, length, isArray } = column.type;
+  return {
+    name: column.name,
+    sqlType: normalizeSqlType(dataType, length, isArray, database),
+    isPrimaryKey,
+    isNullable: !isPrimaryKey && !column.notNull,
+    isArray,
   };
 }
 
@@ -399,12 +557,23 @@ function groupEnd(sql: string, open: number, database: DatabaseDialect): number 
 /** The characters that quote a name in each dialect. */
 const NAME_QUOTES: Record<DatabaseDialect, string> = { PostgreSQL: '"', MySQL: '"`', SQLite: '"`[' };
 
+/** The number of the line `i` is on. */
+function lineOf(sql: string, i: number): number {
+  return sql.slice(0, i).split('\n').length;
+}
+
+/** What is open at the end of the file would take every statement after it with it. */
+function unterminated(sql: string, i: number, what: string): never {
+  throw new Error(`Unterminated ${what} starting at line ${lineOf(sql, i)}`);
+}
+
 /**
  * The index just past the string, quoted identifier, dollar-quoted body or comment that starts at
  * `i`, or `i` itself when none does. Every scan over SQL text in this file goes through here, so a
  * `;`, `,` or parenthesis inside any of them is never mistaken for structure. The rules are the
  * dialect's: MySQL has `#` comments, backslash escapes and backquoted names; SQLite has backquoted and
- * bracketed names; only PostgreSQL has dollar quotes and nested block comments.
+ * bracketed names; only PostgreSQL has dollar quotes and nested block comments. One that is never
+ * closed is an error.
  */
 function skipQuotedOrComment(sql: string, i: number, database: DatabaseDialect): number {
   const comment = commentEnd(sql, i, database);
@@ -429,12 +598,12 @@ function skipQuotedOrComment(sql: string, i: number, database: DatabaseDialect):
         j++;
       }
     }
-    return j;
+    return unterminated(sql, i, ch === "'" ? 'string' : 'quoted identifier');
   }
 
   if (ch === '[' && NAME_QUOTES[database].includes(ch)) {
     const close = sql.indexOf(']', i + 1);
-    return close === -1 ? sql.length : close + 1;
+    return close === -1 ? unterminated(sql, i, 'quoted identifier') : close + 1;
   }
 
   if (ch === '$' && database === 'PostgreSQL' && !/[\w$]/.test(sql[i - 1] ?? '')) {
@@ -442,7 +611,7 @@ function skipQuotedOrComment(sql: string, i: number, database: DatabaseDialect):
     const tag = /^\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$/.exec(sql.slice(i))?.[0];
     if (tag) {
       const close = sql.indexOf(tag, i + tag.length);
-      return close === -1 ? sql.length : close + tag.length;
+      return close === -1 ? unterminated(sql, i, 'dollar-quoted string') : close + tag.length;
     }
   }
 
@@ -461,7 +630,7 @@ function commentEnd(sql: string, i: number, database: DatabaseDialect): number {
 
   if (ch === '/' && next === '*' && database !== 'PostgreSQL') {
     const close = sql.indexOf('*/', i + 2);
-    return close === -1 ? sql.length : close + 2;
+    return close === -1 ? unterminated(sql, i, 'block comment') : close + 2;
   }
 
   if (ch === '/' && next === '*') {
@@ -479,7 +648,7 @@ function commentEnd(sql: string, i: number, database: DatabaseDialect): number {
         j++;
       }
     }
-    return j;
+    return depth > 0 ? unterminated(sql, i, 'block comment') : j;
   }
 
   return i;
@@ -488,7 +657,9 @@ function commentEnd(sql: string, i: number, database: DatabaseDialect): number {
 /**
  * Splits a schema into statements at each `;` that is not inside a string, a quoted identifier, a
  * dollar-quoted body or a comment — a function body is full of them, and a pg_dump comment
- * (`-- Name: users; Type: TABLE`) carries one too.
+ * (`-- Name: users; Type: TABLE`) carries one too. Each statement starts at its first word, without
+ * the comments before it. The rows that follow a `COPY … FROM stdin` are data, not SQL, and are
+ * skipped.
  */
 function splitStatements(sql: string, database: DatabaseDialect): string[] {
   const statements: string[] = [];
@@ -500,15 +671,32 @@ function splitStatements(sql: string, database: DatabaseDialect): string[] {
     if (skipped > i) {
       i = skipped;
     } else if (sql[i] === ';') {
-      statements.push(sql.slice(start, i + 1));
-      start = ++i;
+      const statement = withoutLeadingComments(sql.slice(start, i + 1), database);
+      statements.push(statement);
+      i++;
+      if (database === 'PostgreSQL' && copiesFromStdin(statement, database)) i = copyDataEnd(sql, i);
+      start = i;
     } else {
       i++;
     }
   }
 
-  if (sql.slice(start).trim()) statements.push(sql.slice(start));
+  if (sql.slice(start).trim()) statements.push(withoutLeadingComments(sql.slice(start), database));
   return statements;
+}
+
+/** Whether the statement is a COPY whose rows follow it in the file, as pg_dump writes a table's data. */
+function copiesFromStdin(statement: string, database: DatabaseDialect): boolean {
+  if (!/^COPY\s/i.test(statement)) return false;
+  return words(tokens(statement, 0, statement.length, database)).join(' ').includes(' FROM STDIN');
+}
+
+/** The index just past the `\.` line that ends the rows of the COPY whose statement ends at `from`. */
+function copyDataEnd(sql: string, from: number): number {
+  const end = /^\\\.\r?$/gm;
+  end.lastIndex = from;
+  if (!end.exec(sql)) throw new Error(`Cannot parse the COPY at line ${lineOf(sql, from)}: its data is not ended by \\.`);
+  return end.lastIndex;
 }
 
 /** The statement with its leading whitespace and comments removed. */
