@@ -86,6 +86,40 @@ describe('statements that change a table after its CREATE TABLE', () => {
     expect(() => parseSchema(pg + statement)).toThrow(/Cannot apply DROP TABLE/);
   });
 
+  // phpMyAdmin writes a view's columns as a table first, and the view itself at the end of the dump.
+  const standIn = 'CREATE TABLE `v` (`id` int(11), `name` varchar(50));\nCREATE TABLE `t` (`id` int(11));\n';
+  const view = 'CREATE ALGORITHM=UNDEFINED DEFINER=`root`@`localhost` SQL SECURITY DEFINER VIEW `v`  AS SELECT `t`.`id` AS `id` FROM `t` ;';
+
+  it.each([view, 'CREATE VIEW v AS SELECT 1;', 'CREATE OR REPLACE VIEW `v` (`id`) AS SELECT 1;'])(
+    'accepts the DROP TABLE of a stand-in that %s replaces, and reads the same tables',
+    (createView) => {
+      const sql = `${standIn}DROP TABLE IF EXISTS \`v\`;\n${createView}`;
+      expect(summary(sql, 'MySQL')).toEqual(summary(standIn, 'MySQL'));
+    },
+  );
+
+  it.each([
+    ['no view follows', 'DROP TABLE IF EXISTS `v`;'],
+    ['the view precedes it', `${view}\nDROP TABLE \`v\`;`],
+    ['only one of its tables becomes a view', `DROP TABLE \`v\`, \`t\`;\n${view}`],
+    ['the table is created again', 'DROP TABLE `v`;\nCREATE TABLE `v` (`id` int, `more` int);\nALTER TABLE `v` ADD PRIMARY KEY (`id`);'],
+  ])('rejects a DROP TABLE when %s', (_case, statements) => {
+    expect(() => parseSchema(standIn + statements, { database: 'MySQL' })).toThrow(/Cannot apply DROP TABLE/);
+  });
+
+  it.each([
+    'RENAME TABLE `t` TO `u`;',
+    'RENAME TABLE `a` TO `b`, `t` TO `u`;',
+    'RENAME TABLE `t` TO `old`, `new` TO `t`;',
+  ])('rejects %s of a table defined before it', (statement) => {
+    expect(() => parseSchema(standIn + statement, { database: 'MySQL' })).toThrow(/Cannot apply RENAME TABLE/);
+  });
+
+  it('accepts a RENAME TABLE of tables the schema does not define', () => {
+    const sql = `${standIn}RENAME TABLE \`a\` TO \`b\`, \`c\` TO \`d\`;`;
+    expect(summary(sql, 'MySQL')).toEqual(summary(standIn, 'MySQL'));
+  });
+
   const mysql = 'CREATE TABLE `t` (`id` int(11) NOT NULL, `a` text, `b` text);\n';
 
   it.each([
