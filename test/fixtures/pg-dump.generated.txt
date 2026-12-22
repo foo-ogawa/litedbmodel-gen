@@ -1,6 +1,6 @@
 == users User
   @column({ primaryKey: true }) id?: number;
-  @column() Display Name?: string | null;
+  @column() "Display Name"?: string | null;
   @column() select?: string;
   @column() mail?: unknown | null;
   @column.stringArray() tags?: string[] | null;

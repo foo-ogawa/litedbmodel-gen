@@ -1,5 +1,6 @@
 import type { TableDef, ColumnDef } from './types.js';
 import { mapColumnType } from './type-mapper.js';
+import { IDENTIFIER } from './naming.js';
 
 export function generateColumnCode(table: TableDef): string {
   const lines = table.columns.map(col => formatColumnLine(col));
@@ -10,7 +11,9 @@ function formatColumnLine(col: ColumnDef): string {
   const mapping = mapColumnType(col);
   const decorator = buildDecorator(col, mapping.decorator);
   const nullSuffix = col.isNullable && !col.isPrimaryKey ? ' | null' : '';
-  return `  ${decorator} ${col.name}?: ${mapping.tsType}${nullSuffix};`;
+  // A quoted column may be named anything; as a string literal the property keeps the column's name.
+  const property = IDENTIFIER.test(col.name) ? col.name : JSON.stringify(col.name);
+  return `  ${decorator} ${property}?: ${mapping.tsType}${nullSuffix};`;
 }
 
 /**

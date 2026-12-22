@@ -272,6 +272,7 @@ Rather than generating a model that differs from the schema, `generate` and `bui
 |-------|------------|
 | Two tables of the same name (`auth.users` and `public.users`) | Point `path` at a schema that has only one of them (e.g. `pg_dump --schema=public`) |
 | Two table names that give the same class (`user` and `users`) | Name the class of one of them in `model_classes` |
+| A table name that gives no TypeScript class name (`"Order Items"`, `"order-items"`) | Name its class in `model_classes` |
 | `ALTER TABLE` that adds, drops, renames or modifies a column, changes its type or nullability, renames the table or drops its primary key | Write the table as the schema leaves it in its `CREATE TABLE` (e.g. dump the current database) |
 | `DROP TABLE` of a table defined before it | Keep only the tables the schema leaves |
 | A string, quoted name, dollar quote or block comment that is not closed, or `COPY` data without its `\.` line | Fix the SQL |
@@ -279,6 +280,8 @@ Rather than generating a model that differs from the schema, `generate` and `bui
 | A marker without `table`, or naming a datasource or table that does not exist | Fix the marker |
 
 Statements that leave the columns as they are (`OWNER TO`, `SET DEFAULT`, `ADD CONSTRAINT`, `ADD KEY`, `DISABLE KEYS`, a `MODIFY` that only adds `AUTO_INCREMENT`, …) are accepted, and the rows of `COPY … FROM stdin` are skipped. A second `CREATE TABLE IF NOT EXISTS` of the same table is ignored, as the database ignores it.
+
+A column name that is not a TypeScript identifier (`"first name"`) is written as a quoted property name: `@column() "first name"?: string;`.
 
 ### Supported SQL Types
 

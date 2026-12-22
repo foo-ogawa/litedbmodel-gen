@@ -14,11 +14,22 @@ export function singularize(name: string): string {
   return name;
 }
 
+/** A name TypeScript accepts as a class or property name without quotes. */
+export const IDENTIFIER = /^[$_\p{ID_Start}][$‌‍\p{ID_Continue}]*$/u;
+
 /**
  * Model class for `tableName`. `overrides` (the datasource's `model_classes`) names
  * the class of a table whose plural no suffix rule can tell apart, e.g.
- * `invitation_code_uses` (use) beside `campaign_statuses` (status).
+ * `invitation_code_uses` (use) beside `campaign_statuses` (status), and of a table
+ * whose name gives no class name, e.g. `"Order Items"`.
  */
 export function tableNameToModelClass(tableName: string, overrides: Record<string, string> = {}): string {
-  return overrides[tableName] ?? toPascalCase(singularize(tableName));
+  const modelClass = overrides[tableName] ?? toPascalCase(singularize(tableName));
+  if (!IDENTIFIER.test(modelClass)) {
+    throw new Error(
+      `The table "${tableName}" gives the model class "${modelClass}", which is not a TypeScript identifier. ` +
+        'Name its class in the datasource\'s model_classes.',
+    );
+  }
+  return modelClass;
 }
