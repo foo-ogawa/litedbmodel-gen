@@ -1,0 +1,12 @@
+== users User
+  @column.bigint({ primaryKey: true }) id?: bigint;
+  @column.text() "Display Name"?: string | null;
+  @column.text() select?: string;
+  @column.passthrough() mail?: unknown;
+  @column.stringArray() tags?: string[] | null;
+  @column.decimal() score?: string | null;
+  @column.datetime() created_at?: string;
+== Order Items OrderItem
+  @column.bigint({ primaryKey: true }) order_id?: bigint;
+  @column.bigint({ primaryKey: true }) line_no?: bigint;
+  @column.text() note?: string | null;

@@ -23,6 +23,7 @@ const TYPE_MAP: Record<string, ColumnMapping> = {
   'integer': { decorator: '@column.bigint()', tsType: 'bigint' },
   'smallint': { decorator: '@column.bigint()', tsType: 'bigint' },
   'mediumint': { decorator: '@column.bigint()', tsType: 'bigint' },
+  'tinyint': { decorator: '@column.bigint()', tsType: 'bigint' },
   'bigint': { decorator: '@column.bigint()', tsType: 'bigint' },
   'serial': { decorator: '@column.bigint()', tsType: 'bigint' },
   'bigserial': { decorator: '@column.bigint()', tsType: 'bigint' },
@@ -111,7 +112,8 @@ export function mapColumnType(col: ColumnDef): ColumnMapping {
     return { decorator: '@column.passthrough()', tsType: 'unknown[]' };
   }
 
-  const mapping = TYPE_MAP[col.sqlType];
+  // citext is an extension type, which pg_dump writes with its schema (`public.citext`).
+  const mapping = TYPE_MAP[col.sqlType.replace(/^.+\.(?=citext$)/, '')];
   if (mapping) return mapping;
 
   return { decorator: '@column.passthrough()', tsType: 'unknown' };
