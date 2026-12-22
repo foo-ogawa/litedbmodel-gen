@@ -120,6 +120,32 @@ describe('statements that change a table after its CREATE TABLE', () => {
     expect(summary(sql, 'MySQL')).toEqual(summary(standIn, 'MySQL'));
   });
 
+  describe('a DROP CONSTRAINT', () => {
+    const users = 'CREATE TABLE public.users (id integer NOT NULL, email text NOT NULL);\n';
+    const added = (name: string) => `ALTER TABLE ONLY public.users ADD CONSTRAINT ${name} PRIMARY KEY (id);\n`;
+    const drop = (name: string) => `ALTER TABLE ONLY public.users DROP CONSTRAINT ${name};`;
+
+    it.each([
+      ['a key pg_dump adds', users + added('users_pkey') + drop('users_pkey')],
+      ['a key named in the CREATE TABLE', `CREATE TABLE users (id int, CONSTRAINT pk_u PRIMARY KEY (id));\n${drop('pk_u')}`],
+      ['a key named in its column', `CREATE TABLE users (id int NOT NULL CONSTRAINT pk_u PRIMARY KEY);\n${drop('IF EXISTS PK_U CASCADE')}`],
+      ['an unnamed key, by its default name', `CREATE TABLE users (id int PRIMARY KEY);\n${drop('"users_pkey"')}`],
+      ['an unnamed added key, by its default name', `${users}ALTER TABLE users ADD PRIMARY KEY (id);\n${drop('users_pkey')}`],
+      ['a key before another is added', `${users}${added('pk_u')}${drop('pk_u')}\nALTER TABLE users ADD PRIMARY KEY (email);`],
+    ])('that drops %s is rejected', (_case, sql) => {
+      expect(() => parseSchema(sql)).toThrow(/Cannot apply the ALTER TABLE of .*: it drops the primary key/);
+    });
+
+    it.each([
+      ['another constraint', users + added('users_pkey') + drop('users_email_key')],
+      ['the default name of a key that has another', users + added('pk_u') + drop('users_pkey')],
+      ['a constraint of a table without a key', users + drop('users_pkey')],
+      ['a constraint of a table it precedes', drop('users_pkey') + '\n' + users + added('users_pkey')],
+    ])('of %s is accepted', (_case, sql) => {
+      expect(() => parseSchema(sql)).not.toThrow();
+    });
+  });
+
   const mysql = 'CREATE TABLE `t` (`id` int(11) NOT NULL, `a` text, `b` text);\n';
 
   it.each([
